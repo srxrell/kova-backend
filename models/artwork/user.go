@@ -1,4 +1,4 @@
-package models
+package artwork
 
 type User struct {
 	ID       string `json:"id"`
