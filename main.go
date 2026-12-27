@@ -1135,8 +1135,8 @@ func main() {
 		viewerID := optionalUserID(r)
 		rows, err := pool.Query(r.Context(), `
 			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
-			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
-			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.is_ai_slop_marked, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''), u.is_ai_slop_marked,
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
 			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $1) END,
@@ -1159,8 +1159,8 @@ func main() {
 			var item artwork.FeedArtwork
 			if err := rows.Scan(
 				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
-				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
-				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.IsAISlopMarked, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar, &item.AuthorIsAISlopMarked,
 				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				log.Printf("scan artwork: %v", err)
@@ -1245,8 +1245,8 @@ func main() {
 		var item artwork.FeedArtwork
 		err := pool.QueryRow(r.Context(), `
 			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
-			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
-			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.is_ai_slop_marked, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''), u.is_ai_slop_marked,
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
 			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $2) END,
@@ -1256,8 +1256,8 @@ func main() {
 			WHERE a.id = $1
 		`, artworkID, viewerID).Scan(
 			&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
-			&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
-			&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+			&item.Tags, &item.ExternalLink, &item.AllowComments, &item.IsAISlopMarked, &item.CreatedAt,
+			&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar, &item.AuthorIsAISlopMarked,
 			&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 		)
 		if err != nil {
@@ -1340,10 +1340,107 @@ func main() {
 		json.NewEncoder(w).Encode(items)
 	})
 
+	mux.HandleFunc("POST /api/artworks/{id}/report", func(w http.ResponseWriter, r *http.Request) {
+		reporterID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		artworkID := r.PathValue("id")
+		if artworkID == "" {
+			http.Error(w, "artwork id is required", http.StatusBadRequest)
+			return
+		}
+
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+
+		reason := strings.TrimSpace(req.Reason)
+		switch reason {
+		case "ai_generated", "nsfw", "stolen_art", "spam_or_harassment", "other":
+		default:
+			http.Error(w, "invalid reason", http.StatusBadRequest)
+			return
+		}
+
+		_, err = pool.Exec(r.Context(), `
+			INSERT INTO reports (artwork_id, reporter_id, reason)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (artwork_id, reporter_id) DO NOTHING
+		`, artworkID, reporterID, reason)
+		if err != nil {
+			log.Printf("insert report: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		marked := false
+		if reason == "ai_generated" {
+			var count int
+			err = pool.QueryRow(r.Context(), `
+				SELECT COUNT(*)
+				FROM reports
+				WHERE artwork_id = $1 AND reason = 'ai_generated'
+			`, artworkID).Scan(&count)
+			if err != nil {
+				log.Printf("count reports: %v", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+
+			if count >= 3 {
+				_, err = pool.Exec(r.Context(), `
+					WITH updated_art AS (
+						UPDATE artworks
+						SET is_ai_slop_marked = true
+						WHERE id = $1
+						RETURNING user_id
+					)
+					UPDATE users
+					SET is_ai_slop_marked = true
+					WHERE id IN (SELECT user_id FROM updated_art)
+				`, artworkID)
+				if err != nil {
+					log.Printf("mark ai slop: %v", err)
+					http.Error(w, "internal error", http.StatusInternalServerError)
+					return
+				}
+				marked = true
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"marked": marked,
+		})
+	})
+
 	mux.HandleFunc("POST /api/artworks", func(w http.ResponseWriter, r *http.Request) {
 		userID, err := getUserID(r)
 		if err != nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		var isSlopMarked bool
+		err = pool.QueryRow(r.Context(), `
+			SELECT is_ai_slop_marked FROM users WHERE id = $1
+		`, userID).Scan(&isSlopMarked)
+		if err != nil {
+			log.Printf("check slop status: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if isSlopMarked {
+			http.Error(w, "account is marked as AI SLOP", http.StatusForbidden)
 			return
 		}
 
@@ -1419,6 +1516,7 @@ func main() {
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(a)
 	})
+
 
 	mux.HandleFunc("DELETE /api/artworks/{id}", func(w http.ResponseWriter, r *http.Request) {
 		userID, err := getUserID(r)

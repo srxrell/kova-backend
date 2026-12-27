@@ -3,30 +3,32 @@ package artwork
 import "time"
 
 type Artwork struct {
-	ID            string    `json:"id"`
-	UserID        string    `json:"user_id"`
-	Title         string    `json:"title"`
-	Description   string    `json:"description"`
-	ImageURL      string    `json:"image_url"`
-	Width         int       `json:"width"`
-	Height        int       `json:"height"`
-	Tags          []string  `json:"tags"`
-	ExternalLink  string    `json:"external_link"`
-	AllowComments bool      `json:"allow_comments"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID             string    `json:"id"`
+	UserID         string    `json:"user_id"`
+	Title          string    `json:"title"`
+	Description    string    `json:"description"`
+	ImageURL       string    `json:"image_url"`
+	Width          int       `json:"width"`
+	Height         int       `json:"height"`
+	Tags           []string  `json:"tags"`
+	ExternalLink   string    `json:"external_link"`
+	AllowComments  bool      `json:"allow_comments"`
+	IsAISlopMarked bool      `json:"is_ai_slop_marked"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type FeedArtwork struct {
 	Artwork
-	AuthorID        string `json:"author_id"`
-	AuthorUsername  string `json:"username"`
-	AuthorFirstName string `json:"firstname"`
-	AuthorLastName  string `json:"lastname"`
-	AuthorAvatar    string `json:"avatar"`
-	LikesCount      int    `json:"likes_count"`
-	CommentsCount   int    `json:"comments_count"`
-	IsLiked         bool   `json:"is_liked"`
-	IsBookmarked    bool   `json:"is_bookmarked"`
+	AuthorID             string `json:"author_id"`
+	AuthorUsername       string `json:"username"`
+	AuthorFirstName      string `json:"firstname"`
+	AuthorLastName       string `json:"lastname"`
+	AuthorAvatar         string `json:"avatar"`
+	AuthorIsAISlopMarked bool   `json:"author_is_ai_slop_marked"`
+	LikesCount           int    `json:"likes_count"`
+	CommentsCount        int    `json:"comments_count"`
+	IsLiked              bool   `json:"is_liked"`
+	IsBookmarked         bool   `json:"is_bookmarked"`
 }
 
 type Comment struct {
