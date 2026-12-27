@@ -19,6 +19,7 @@ type User struct {
 	ShowInSearch         bool   `json:"show_in_search"`
 	AllowMentions        bool   `json:"allow_mentions"`
 	ThemeMode            string `json:"theme_mode"`
+	Language             string `json:"language"`
 	Email                string `json:"-"`
 	Password             string `json:"-"`
 }

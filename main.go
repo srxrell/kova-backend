@@ -152,6 +152,7 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		       COALESCE(u.notify_comments, true), COALESCE(u.hide_nsfw, true),
 		       COALESCE(u.allow_comments_default, true), COALESCE(u.show_in_search, true),
 		       COALESCE(u.allow_mentions, true), COALESCE(u.theme_mode, 'light'),
+		       COALESCE(u.language, 'ru'),
 		       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
@@ -167,7 +168,7 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		&resp.NotifyLikes, &resp.NotifyFollows,
 		&resp.NotifyComments, &resp.HideNSFW,
 		&resp.AllowCommentsDefault, &resp.ShowInSearch,
-		&resp.AllowMentions, &resp.ThemeMode,
+		&resp.AllowMentions, &resp.ThemeMode, &resp.Language,
 		&resp.ArtworksCount, &resp.FollowersCount, &resp.FollowingCount,
 		&resp.IsFollowing,
 	)
@@ -539,6 +540,7 @@ func main() {
 			ShowInSearch         *bool   `json:"show_in_search"`
 			AllowMentions        *bool   `json:"allow_mentions"`
 			ThemeMode            *string `json:"theme_mode"`
+			Language             *string `json:"language"`
 		}
 		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
@@ -622,6 +624,14 @@ func main() {
 				return
 			}
 			_, _ = pool.Exec(r.Context(), `UPDATE users SET theme_mode = $1 WHERE id = $2`, tm, userID)
+		}
+		if req.Language != nil {
+			lang := strings.ToLower(strings.TrimSpace(*req.Language))
+			if lang != "ru" && lang != "en" {
+				http.Error(w, "invalid language", http.StatusBadRequest)
+				return
+			}
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET language = $1 WHERE id = $2`, lang, userID)
 		}
 
 		resp, err := fetchUserProfile(r.Context(), pool, userID, "")
