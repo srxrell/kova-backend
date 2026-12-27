@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
+	"net/smtp"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -95,6 +98,48 @@ func parseTags(raw string) []string {
 	return out
 }
 
+func storageKeyFromURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	base := path.Base(u.Path)
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+func sendResetEmail(toEmail, code string) error {
+	host := strings.TrimSpace(os.Getenv("SMTP_HOST"))
+	port := strings.TrimSpace(os.Getenv("SMTP_PORT"))
+	user := strings.TrimSpace(os.Getenv("SMTP_USER"))
+	pass := strings.TrimSpace(os.Getenv("SMTP_PASS"))
+	from := strings.TrimSpace(os.Getenv("SMTP_FROM"))
+	if host == "" {
+		return fmt.Errorf("smtp not configured")
+	}
+	if port == "" {
+		port = "587"
+	}
+	if from == "" {
+		from = user
+	}
+	msg := []byte(fmt.Sprintf(
+		"From: %s\r\nTo: %s\r\nSubject: KOVA Password Reset\r\n\r\nYour KOVA reset code: %s (valid for 15 minutes).\r\n",
+		from, toEmail, code,
+	))
+	var authSMTP smtp.Auth
+	if user != "" {
+		authSMTP = smtp.PlainAuth("", user, pass, host)
+	}
+	return smtp.SendMail(host+":"+port, authSMTP, from, []string{toEmail}, msg)
+}
+
 func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerID string) (artwork.UserProfile, error) {
 	var resp artwork.UserProfile
 	err := pool.QueryRow(ctx, `
@@ -103,6 +148,10 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		       COALESCE(u.bio, ''), COALESCE(u.avatar, ''), u.is_private,
 		       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#8372F8'),
 		       COALESCE(u.avatar_position, 'right'),
+		       COALESCE(u.notify_likes, true), COALESCE(u.notify_follows, true),
+		       COALESCE(u.notify_comments, true), COALESCE(u.hide_nsfw, true),
+		       COALESCE(u.allow_comments_default, true), COALESCE(u.show_in_search, true),
+		       COALESCE(u.allow_mentions, true), COALESCE(u.theme_mode, 'light'),
 		       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
@@ -115,6 +164,10 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		&resp.ID, &resp.Username, &resp.FirstName, &resp.LastName,
 		&resp.Bio, &resp.Avatar, &resp.IsPrivate,
 		&resp.BannerType, &resp.BannerBackground, &resp.AvatarPosition,
+		&resp.NotifyLikes, &resp.NotifyFollows,
+		&resp.NotifyComments, &resp.HideNSFW,
+		&resp.AllowCommentsDefault, &resp.ShowInSearch,
+		&resp.AllowMentions, &resp.ThemeMode,
 		&resp.ArtworksCount, &resp.FollowersCount, &resp.FollowingCount,
 		&resp.IsFollowing,
 	)
@@ -123,6 +176,22 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 
 func createNotification(ctx context.Context, pool *pgxpool.Pool, userID, actorID, notifType, artworkID, text string) {
 	if userID == "" || actorID == "" || userID == actorID {
+		return
+	}
+	var notifyLikes, notifyFollows, notifyComments bool
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(notify_likes, true), COALESCE(notify_follows, true), COALESCE(notify_comments, true)
+		FROM users WHERE id = $1
+	`, userID).Scan(&notifyLikes, &notifyFollows, &notifyComments); err != nil {
+		return
+	}
+	if notifType == "like" && !notifyLikes {
+		return
+	}
+	if notifType == "follow" && !notifyFollows {
+		return
+	}
+	if notifType == "comment" && !notifyComments {
 		return
 	}
 	if artworkID == "" {
@@ -333,6 +402,103 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("POST /api/auth/forgot-password", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		normalizedEmail, ok := security.ValidateEmail(req.Email)
+		if !ok {
+			http.Error(w, "invalid email address", http.StatusBadRequest)
+			return
+		}
+
+		var userID string
+		if err := pool.QueryRow(r.Context(), `SELECT id FROM users WHERE LOWER(email) = $1`, normalizedEmail).Scan(&userID); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"status": "sent"})
+			return
+		}
+
+		num, err := rand.Int(rand.Reader, big.NewInt(900000))
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		code := fmt.Sprintf("%06d", num.Int64()+100000)
+		codeHash, err := auth.HashPassword(code)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		_, _ = pool.Exec(r.Context(), `DELETE FROM password_resets WHERE user_id = $1`, userID)
+		if _, err := pool.Exec(r.Context(), `
+			INSERT INTO password_resets (user_id, code_hash, expires_at)
+			VALUES ($1, $2, $3)
+		`, userID, codeHash, time.Now().Add(15*time.Minute)); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		if err := sendResetEmail(normalizedEmail, code); err != nil {
+			http.Error(w, "SMTP not configured on server; cannot send reset code", http.StatusServiceUnavailable)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"status": "sent"})
+	})
+
+	mux.HandleFunc("POST /api/auth/reset-password", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Email       string `json:"email"`
+			Code        string `json:"code"`
+			NewPassword string `json:"new_password"`
+		}
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		normalizedEmail, ok := security.ValidateEmail(req.Email)
+		if !ok || !security.ValidatePassword(req.NewPassword) || len(strings.TrimSpace(req.Code)) != 6 {
+			http.Error(w, "invalid reset parameters", http.StatusBadRequest)
+			return
+		}
+
+		var userID, codeHash string
+		var expiresAt time.Time
+		err := pool.QueryRow(r.Context(), `
+			SELECT u.id, pr.code_hash, pr.expires_at
+			FROM users u
+			JOIN password_resets pr ON pr.user_id = u.id
+			WHERE LOWER(u.email) = $1
+			ORDER BY pr.created_at DESC
+			LIMIT 1
+		`, normalizedEmail).Scan(&userID, &codeHash, &expiresAt)
+		if err != nil || time.Now().After(expiresAt) || !auth.VerifyPassword(strings.TrimSpace(req.Code), codeHash) {
+			http.Error(w, "invalid or expired reset code", http.StatusBadRequest)
+			return
+		}
+
+		newHash, err := auth.HashPassword(req.NewPassword)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if _, err := pool.Exec(r.Context(), `UPDATE users SET password_hash = $1 WHERE id = $2`, newHash, userID); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		_, _ = pool.Exec(r.Context(), `DELETE FROM password_resets WHERE user_id = $1`, userID)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "reset"})
+	})
+
 	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
 		userID, err := getUserID(r)
 		if err != nil {
@@ -359,12 +525,20 @@ func main() {
 		}
 
 		var req struct {
-			Username       *string `json:"username"`
-			FirstName      *string `json:"firstname"`
-			LastName       *string `json:"lastname"`
-			Bio            *string `json:"bio"`
-			IsPrivate      *bool   `json:"isprivate"`
-			AvatarPosition *string `json:"avatar_position"`
+			Username             *string `json:"username"`
+			FirstName            *string `json:"firstname"`
+			LastName             *string `json:"lastname"`
+			Bio                  *string `json:"bio"`
+			IsPrivate            *bool   `json:"isprivate"`
+			AvatarPosition       *string `json:"avatar_position"`
+			NotifyLikes          *bool   `json:"notify_likes"`
+			NotifyFollows        *bool   `json:"notify_follows"`
+			NotifyComments       *bool   `json:"notify_comments"`
+			HideNSFW             *bool   `json:"hide_nsfw"`
+			AllowCommentsDefault *bool   `json:"allow_comments_default"`
+			ShowInSearch         *bool   `json:"show_in_search"`
+			AllowMentions        *bool   `json:"allow_mentions"`
+			ThemeMode            *string `json:"theme_mode"`
 		}
 		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
@@ -419,6 +593,35 @@ func main() {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
+		}
+		if req.NotifyLikes != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET notify_likes = $1 WHERE id = $2`, *req.NotifyLikes, userID)
+		}
+		if req.NotifyFollows != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET notify_follows = $1 WHERE id = $2`, *req.NotifyFollows, userID)
+		}
+		if req.NotifyComments != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET notify_comments = $1 WHERE id = $2`, *req.NotifyComments, userID)
+		}
+		if req.HideNSFW != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET hide_nsfw = $1 WHERE id = $2`, *req.HideNSFW, userID)
+		}
+		if req.AllowCommentsDefault != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET allow_comments_default = $1 WHERE id = $2`, *req.AllowCommentsDefault, userID)
+		}
+		if req.ShowInSearch != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET show_in_search = $1 WHERE id = $2`, *req.ShowInSearch, userID)
+		}
+		if req.AllowMentions != nil {
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET allow_mentions = $1 WHERE id = $2`, *req.AllowMentions, userID)
+		}
+		if req.ThemeMode != nil {
+			tm := strings.ToLower(strings.TrimSpace(*req.ThemeMode))
+			if tm != "light" && tm != "dark" && tm != "system" {
+				http.Error(w, "invalid theme_mode", http.StatusBadRequest)
+				return
+			}
+			_, _ = pool.Exec(r.Context(), `UPDATE users SET theme_mode = $1 WHERE id = $2`, tm, userID)
 		}
 
 		resp, err := fetchUserProfile(r.Context(), pool, userID, "")
@@ -571,6 +774,9 @@ func main() {
 			return
 		}
 
+		var oldAvatar string
+		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(avatar, '') FROM users WHERE id = $1`, userID).Scan(&oldAvatar)
+
 		_, avatarURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 		if err != nil {
 			log.Printf("save avatar: %v", err)
@@ -585,6 +791,9 @@ func main() {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
+		if oldKey := storageKeyFromURL(oldAvatar); oldKey != "" {
+			_ = store.Delete(r.Context(), oldKey)
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
@@ -598,9 +807,14 @@ func main() {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		var oldAvatar string
+		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(avatar, '') FROM users WHERE id = $1`, userID).Scan(&oldAvatar)
 		if _, err := pool.Exec(r.Context(), `UPDATE users SET avatar = '' WHERE id = $1`, userID); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
+		}
+		if oldKey := storageKeyFromURL(oldAvatar); oldKey != "" {
+			_ = store.Delete(r.Context(), oldKey)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -642,6 +856,9 @@ func main() {
 				return
 			}
 
+			var oldBannerType, oldBannerBg string
+			_ = pool.QueryRow(r.Context(), `SELECT COALESCE(banner_type, ''), COALESCE(banner_bg, '') FROM users WHERE id = $1`, userID).Scan(&oldBannerType, &oldBannerBg)
+
 			_, imageURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 			if err != nil {
 				log.Printf("save banner: %v", err)
@@ -655,6 +872,11 @@ func main() {
 			if err != nil {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
+			}
+			if oldBannerType == "image" {
+				if oldKey := storageKeyFromURL(oldBannerBg); oldKey != "" {
+					_ = store.Delete(r.Context(), oldKey)
+				}
 			}
 
 			w.Header().Set("Content-Type", "application/json")
@@ -706,7 +928,7 @@ func main() {
 			           SELECT 1 FROM follows f WHERE f.follower_id::text = $2 AND f.following_id = u.id
 			       ) END
 			FROM users u
-			WHERE ($1 = '%%' OR u.username ILIKE $1 OR u.first_name ILIKE $1 OR u.last_name ILIKE $1)
+			WHERE COALESCE(u.show_in_search, true) = true AND ($1 = '%%' OR u.username ILIKE $1 OR u.first_name ILIKE $1 OR u.last_name ILIKE $1)
 			ORDER BY u.created_at DESC
 			LIMIT 30
 		`, pattern, viewerID)
@@ -1200,16 +1422,16 @@ func main() {
 			return
 		}
 
-		tag, err := pool.Exec(r.Context(), `
-			DELETE FROM artworks WHERE id = $1 AND user_id = $2
-		`, artworkID, userID)
+		var imageURL string
+		err = pool.QueryRow(r.Context(), `
+			DELETE FROM artworks WHERE id = $1 AND user_id = $2 RETURNING image_url
+		`, artworkID, userID).Scan(&imageURL)
 		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		if tag.RowsAffected() == 0 {
 			http.Error(w, "artwork not found", http.StatusNotFound)
 			return
+		}
+		if key := storageKeyFromURL(imageURL); key != "" {
+			_ = store.Delete(r.Context(), key)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
