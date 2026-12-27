@@ -107,7 +107,7 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
 		       CASE WHEN $2 = '' THEN false ELSE EXISTS(
-		           SELECT 1 FROM follows f WHERE f.follower_id = $2::uuid AND f.following_id = u.id
+		           SELECT 1 FROM follows f WHERE f.follower_id::text = $2 AND f.following_id = u.id
 		       ) END
 		FROM users u
 		WHERE u.id = $1
@@ -342,6 +342,7 @@ func main() {
 
 		resp, err := fetchUserProfile(r.Context(), pool, userID, "")
 		if err != nil {
+			log.Printf("get me (%s): %v", userID, err)
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
@@ -422,6 +423,7 @@ func main() {
 
 		resp, err := fetchUserProfile(r.Context(), pool, userID, "")
 		if err != nil {
+			log.Printf("get me (%s): %v", userID, err)
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
@@ -701,7 +703,7 @@ func main() {
 			       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
 			       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
 			       CASE WHEN $2 = '' THEN false ELSE EXISTS(
-			           SELECT 1 FROM follows f WHERE f.follower_id = $2::uuid AND f.following_id = u.id
+			           SELECT 1 FROM follows f WHERE f.follower_id::text = $2 AND f.following_id = u.id
 			       ) END
 			FROM users u
 			WHERE ($1 = '%%' OR u.username ILIKE $1 OR u.first_name ILIKE $1 OR u.last_name ILIKE $1)
@@ -811,7 +813,7 @@ func main() {
 			       (SELECT COUNT(*) FROM follows f2 WHERE f2.following_id = u.id),
 			       (SELECT COUNT(*) FROM follows f2 WHERE f2.follower_id = u.id),
 			       CASE WHEN $2 = '' THEN false ELSE EXISTS(
-			           SELECT 1 FROM follows f3 WHERE f3.follower_id = $2::uuid AND f3.following_id = u.id
+			           SELECT 1 FROM follows f3 WHERE f3.follower_id::text = $2 AND f3.following_id = u.id
 			       ) END
 			FROM follows f
 			JOIN users u ON u.id = f.follower_id
@@ -863,7 +865,7 @@ func main() {
 			       (SELECT COUNT(*) FROM follows f2 WHERE f2.following_id = u.id),
 			       (SELECT COUNT(*) FROM follows f2 WHERE f2.follower_id = u.id),
 			       CASE WHEN $2 = '' THEN false ELSE EXISTS(
-			           SELECT 1 FROM follows f3 WHERE f3.follower_id = $2::uuid AND f3.following_id = u.id
+			           SELECT 1 FROM follows f3 WHERE f3.follower_id::text = $2 AND f3.following_id = u.id
 			       ) END
 			FROM follows f
 			JOIN users u ON u.id = f.following_id
@@ -905,11 +907,11 @@ func main() {
 			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
-			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $1::uuid) END,
-			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $1::uuid) END
+			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $1) END,
+			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id::text = $1) END
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
-			WHERE u.is_private = false OR ($1 <> '' AND u.id = $1::uuid)
+			WHERE u.is_private = false OR ($1 <> '' AND u.id::text = $1)
 			ORDER BY a.created_at DESC, a.id DESC
 			LIMIT 40
 		`, viewerID)
@@ -958,8 +960,8 @@ func main() {
 			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
-			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $3::uuid) END,
-			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $3::uuid) END
+			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $3) END,
+			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id::text = $3) END
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
 			WHERE u.is_private = false AND (
@@ -1015,8 +1017,8 @@ func main() {
 			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
-			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $2::uuid) END,
-			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $2::uuid) END
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $2) END,
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id::text = $2) END
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
 			WHERE a.id = $1
@@ -1070,8 +1072,8 @@ func main() {
 			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
-			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $2::uuid) END,
-			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $2::uuid) END
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $2) END,
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id::text = $2) END
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
 			WHERE a.user_id = $1
