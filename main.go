@@ -152,7 +152,7 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		       COALESCE(u.notify_comments, true), COALESCE(u.hide_nsfw, true),
 		       COALESCE(u.allow_comments_default, true), COALESCE(u.show_in_search, true),
 		       COALESCE(u.allow_mentions, true), COALESCE(u.theme_mode, 'light'),
-		       COALESCE(u.language, 'ru'),
+		       COALESCE(u.language, 'en'),
 		       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
