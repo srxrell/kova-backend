@@ -20,16 +20,20 @@ import (
 	"backend/security"
 	"backend/storage"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 )
 
 const (
-	maxJSONBodyBytes   int64 = 64 << 10 // 64 KB
-	maxAvatarBytes     int64 = 10 << 20 // 10 MB
-	maxArtworkBytes    int64 = 15 << 20 // 15 MB
-	maxImageDimension        = 16384
-	maxProfileNameRunes      = 50
-	maxArtworkTitleRunes     = 120
+	maxJSONBodyBytes     int64 = 64 << 10
+	maxAvatarBytes       int64 = 10 << 20
+	maxArtworkBytes      int64 = 15 << 20
+	maxImageDimension          = 16384
+	maxProfileNameRunes        = 50
+	maxBioRunes                = 240
+	maxArtworkTitleRunes       = 120
+	maxArtworkDescRunes        = 1000
+	maxCommentRunes            = 500
 )
 
 func loadJWTSecret() []byte {
@@ -59,6 +63,79 @@ func truncateRunes(s string, max int) string {
 		return string(r[:max])
 	}
 	return string(r)
+}
+
+func parseTags(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []string{}
+	}
+	var parts []string
+	if strings.HasPrefix(raw, "[") {
+		_ = json.Unmarshal([]byte(raw), &parts)
+	} else {
+		parts = strings.Split(raw, ",")
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tag := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(p, "#")))
+		if tag == "" || len([]rune(tag)) > 30 {
+			continue
+		}
+		if _, ok := seen[tag]; ok {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+		if len(out) >= 15 {
+			break
+		}
+	}
+	return out
+}
+
+func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerID string) (artwork.UserProfile, error) {
+	var resp artwork.UserProfile
+	err := pool.QueryRow(ctx, `
+		SELECT u.id, u.username,
+		       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''),
+		       COALESCE(u.bio, ''), COALESCE(u.avatar, ''), u.is_private,
+		       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#8372F8'),
+		       COALESCE(u.avatar_position, 'right'),
+		       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
+		       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
+		       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
+		       CASE WHEN $2 = '' THEN false ELSE EXISTS(
+		           SELECT 1 FROM follows f WHERE f.follower_id = $2::uuid AND f.following_id = u.id
+		       ) END
+		FROM users u
+		WHERE u.id = $1
+	`, targetID, viewerID).Scan(
+		&resp.ID, &resp.Username, &resp.FirstName, &resp.LastName,
+		&resp.Bio, &resp.Avatar, &resp.IsPrivate,
+		&resp.BannerType, &resp.BannerBackground, &resp.AvatarPosition,
+		&resp.ArtworksCount, &resp.FollowersCount, &resp.FollowingCount,
+		&resp.IsFollowing,
+	)
+	return resp, err
+}
+
+func createNotification(ctx context.Context, pool *pgxpool.Pool, userID, actorID, notifType, artworkID, text string) {
+	if userID == "" || actorID == "" || userID == actorID {
+		return
+	}
+	if artworkID == "" {
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO notifications (user_id, actor_id, type, text)
+			VALUES ($1, $2, $3, $4)
+		`, userID, actorID, notifType, text)
+		return
+	}
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO notifications (user_id, actor_id, type, artwork_id, text)
+		VALUES ($1, $2, $3, $4, $5)
+	`, userID, actorID, notifType, artworkID, text)
 }
 
 func main() {
@@ -104,6 +181,10 @@ func main() {
 	}
 	defer pool.Close()
 
+	if err := db.EnsureSchema(ctx, pool); err != nil {
+		log.Fatalf("schema setup failed: %v", err)
+	}
+
 	mux := http.NewServeMux()
 
 	var store storage.Storage
@@ -138,6 +219,14 @@ func main() {
 			return "", fmt.Errorf("missing token")
 		}
 		return auth.ParseToken(strings.TrimSpace(header[7:]), secret)
+	}
+
+	optionalUserID := func(r *http.Request) string {
+		id, err := getUserID(r)
+		if err != nil {
+			return ""
+		}
+		return id
 	}
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -251,22 +340,7 @@ func main() {
 			return
 		}
 
-		var resp artwork.UserProfile
-		err = pool.QueryRow(r.Context(), `
-			SELECT u.id, u.username,
-			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''),
-			       COALESCE(u.avatar, ''), u.is_private,
-			       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#7B61FF'),
-			       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
-			       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
-			       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id)
-			FROM users u
-			WHERE u.id = $1
-		`, userID).Scan(
-			&resp.ID, &resp.Username, &resp.FirstName, &resp.LastName,
-			&resp.Avatar, &resp.IsPrivate, &resp.BannerType, &resp.BannerBackground,
-			&resp.ArtworksCount, &resp.FollowersCount, &resp.FollowingCount,
-		)
+		resp, err := fetchUserProfile(r.Context(), pool, userID, "")
 		if err != nil {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
@@ -284,15 +358,29 @@ func main() {
 		}
 
 		var req struct {
-			FirstName *string `json:"firstname"`
-			LastName  *string `json:"lastname"`
-			IsPrivate *bool   `json:"isprivate"`
+			Username       *string `json:"username"`
+			FirstName      *string `json:"firstname"`
+			LastName       *string `json:"lastname"`
+			Bio            *string `json:"bio"`
+			IsPrivate      *bool   `json:"isprivate"`
+			AvatarPosition *string `json:"avatar_position"`
 		}
 		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
 
+		if req.Username != nil {
+			uname := strings.TrimSpace(*req.Username)
+			if !security.ValidateUsername(uname) {
+				http.Error(w, "username must be 3-30 chars (letters, digits, . or _)", http.StatusBadRequest)
+				return
+			}
+			if _, err := pool.Exec(r.Context(), `UPDATE users SET username = $1 WHERE id = $2`, uname, userID); err != nil {
+				http.Error(w, "username already taken", http.StatusConflict)
+				return
+			}
+		}
 		if req.FirstName != nil {
 			fn := truncateRunes(*req.FirstName, maxProfileNameRunes)
 			if _, err := pool.Exec(r.Context(), `UPDATE users SET first_name = $1 WHERE id = $2`, fn, userID); err != nil {
@@ -307,40 +395,32 @@ func main() {
 				return
 			}
 		}
+		if req.Bio != nil {
+			bio := truncateRunes(*req.Bio, maxBioRunes)
+			if _, err := pool.Exec(r.Context(), `UPDATE users SET bio = $1 WHERE id = $2`, bio, userID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+		}
 		if req.IsPrivate != nil {
 			if _, err := pool.Exec(r.Context(), `UPDATE users SET is_private = $1 WHERE id = $2`, *req.IsPrivate, userID); err != nil {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
 		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "updated"})
-	})
-
-	mux.HandleFunc("GET /api/users/{id}", func(w http.ResponseWriter, r *http.Request) {
-		targetID := r.PathValue("id")
-		if !security.ValidateUUID(targetID) {
-			http.Error(w, "invalid user id", http.StatusBadRequest)
-			return
+		if req.AvatarPosition != nil {
+			pos := strings.ToLower(strings.TrimSpace(*req.AvatarPosition))
+			if pos != "left" && pos != "top" && pos != "right" {
+				http.Error(w, "invalid avatar_position", http.StatusBadRequest)
+				return
+			}
+			if _, err := pool.Exec(r.Context(), `UPDATE users SET avatar_position = $1 WHERE id = $2`, pos, userID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
 		}
 
-		var resp artwork.UserProfile
-		err := pool.QueryRow(r.Context(), `
-			SELECT u.id, u.username,
-			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''),
-			       COALESCE(u.avatar, ''), u.is_private,
-			       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#7B61FF'),
-			       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
-			       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
-			       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id)
-			FROM users u
-			WHERE u.id = $1
-		`, targetID).Scan(
-			&resp.ID, &resp.Username, &resp.FirstName, &resp.LastName,
-			&resp.Avatar, &resp.IsPrivate, &resp.BannerType, &resp.BannerBackground,
-			&resp.ArtworksCount, &resp.FollowersCount, &resp.FollowingCount,
-		)
+		resp, err := fetchUserProfile(r.Context(), pool, userID, "")
 		if err != nil {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
@@ -348,6 +428,109 @@ func main() {
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("DELETE /api/me", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		tag, err := pool.Exec(r.Context(), `DELETE FROM users WHERE id = $1`, userID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("PATCH /api/me/email", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		var req struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+
+		normalizedEmail, ok := security.ValidateEmail(req.Email)
+		if !ok {
+			http.Error(w, "invalid email address", http.StatusBadRequest)
+			return
+		}
+
+		var hash string
+		if err := pool.QueryRow(r.Context(), `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&hash); err != nil {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+		if !auth.VerifyPassword(req.Password, hash) {
+			http.Error(w, "invalid password", http.StatusUnauthorized)
+			return
+		}
+
+		if _, err := pool.Exec(r.Context(), `UPDATE users SET email = $1 WHERE id = $2`, normalizedEmail, userID); err != nil {
+			http.Error(w, "email already in use", http.StatusConflict)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"email": normalizedEmail})
+	})
+
+	mux.HandleFunc("PATCH /api/me/password", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		var req struct {
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
+		}
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if !security.ValidatePassword(req.NewPassword) {
+			http.Error(w, "new password must be 6-128 characters", http.StatusBadRequest)
+			return
+		}
+
+		var hash string
+		if err := pool.QueryRow(r.Context(), `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&hash); err != nil {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+		if !auth.VerifyPassword(req.CurrentPassword, hash) {
+			http.Error(w, "invalid current password", http.StatusUnauthorized)
+			return
+		}
+
+		newHash, err := auth.HashPassword(req.NewPassword)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if _, err := pool.Exec(r.Context(), `UPDATE users SET password_hash = $1 WHERE id = $2`, newHash, userID); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "updated"})
 	})
 
 	mux.HandleFunc("PATCH /api/me/avatar", func(w http.ResponseWriter, r *http.Request) {
@@ -405,6 +588,19 @@ func main() {
 		json.NewEncoder(w).Encode(map[string]string{
 			"avatar": avatarURL,
 		})
+	})
+
+	mux.HandleFunc("DELETE /api/me/avatar", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if _, err := pool.Exec(r.Context(), `UPDATE users SET avatar = '' WHERE id = $1`, userID); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	mux.HandleFunc("PATCH /api/me/banner", func(w http.ResponseWriter, r *http.Request) {
@@ -490,6 +686,72 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("GET /api/users/search", func(w http.ResponseWriter, r *http.Request) {
+		q := truncateRunes(r.URL.Query().Get("q"), 60)
+		viewerID := optionalUserID(r)
+		pattern := "%" + q + "%"
+
+		rows, err := pool.Query(r.Context(), `
+			SELECT u.id, u.username,
+			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''),
+			       COALESCE(u.bio, ''), COALESCE(u.avatar, ''), u.is_private,
+			       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#8372F8'),
+			       COALESCE(u.avatar_position, 'right'),
+			       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
+			       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
+			       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(
+			           SELECT 1 FROM follows f WHERE f.follower_id = $2::uuid AND f.following_id = u.id
+			       ) END
+			FROM users u
+			WHERE ($1 = '%%' OR u.username ILIKE $1 OR u.first_name ILIKE $1 OR u.last_name ILIKE $1)
+			ORDER BY u.created_at DESC
+			LIMIT 30
+		`, pattern, viewerID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		items := make([]artwork.UserProfile, 0)
+		for rows.Next() {
+			var u artwork.UserProfile
+			if err := rows.Scan(
+				&u.ID, &u.Username, &u.FirstName, &u.LastName,
+				&u.Bio, &u.Avatar, &u.IsPrivate,
+				&u.BannerType, &u.BannerBackground, &u.AvatarPosition,
+				&u.ArtworksCount, &u.FollowersCount, &u.FollowingCount,
+				&u.IsFollowing,
+			); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			items = append(items, u)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(items)
+	})
+
+	mux.HandleFunc("GET /api/users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		targetID := r.PathValue("id")
+		if !security.ValidateUUID(targetID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+
+		viewerID := optionalUserID(r)
+		resp, err := fetchUserProfile(r.Context(), pool, targetID, viewerID)
+		if err != nil {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	})
+
 	mux.HandleFunc("POST /api/users/{id}/follow", func(w http.ResponseWriter, r *http.Request) {
 		userID, err := getUserID(r)
 		if err != nil {
@@ -524,22 +786,133 @@ func main() {
 				return
 			}
 			following = true
+			createNotification(r.Context(), pool, targetID, userID, "follow", "", "подписался на вас")
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]bool{"following": following})
 	})
 
-	mux.HandleFunc("GET /api/artworks", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/users/{id}/followers", func(w http.ResponseWriter, r *http.Request) {
+		targetID := r.PathValue("id")
+		if !security.ValidateUUID(targetID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+		viewerID := optionalUserID(r)
+
 		rows, err := pool.Query(r.Context(), `
-			SELECT a.id, a.title, a.image_url, a.width, a.height,
-			       u.id, u.username, COALESCE(u.avatar, '')
+			SELECT u.id, u.username,
+			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''),
+			       COALESCE(u.bio, ''), COALESCE(u.avatar, ''), u.is_private,
+			       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#8372F8'),
+			       COALESCE(u.avatar_position, 'right'),
+			       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
+			       (SELECT COUNT(*) FROM follows f2 WHERE f2.following_id = u.id),
+			       (SELECT COUNT(*) FROM follows f2 WHERE f2.follower_id = u.id),
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(
+			           SELECT 1 FROM follows f3 WHERE f3.follower_id = $2::uuid AND f3.following_id = u.id
+			       ) END
+			FROM follows f
+			JOIN users u ON u.id = f.follower_id
+			WHERE f.following_id = $1
+			ORDER BY f.created_at DESC
+			LIMIT 100
+		`, targetID, viewerID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		items := make([]artwork.UserProfile, 0)
+		for rows.Next() {
+			var u artwork.UserProfile
+			if err := rows.Scan(
+				&u.ID, &u.Username, &u.FirstName, &u.LastName,
+				&u.Bio, &u.Avatar, &u.IsPrivate,
+				&u.BannerType, &u.BannerBackground, &u.AvatarPosition,
+				&u.ArtworksCount, &u.FollowersCount, &u.FollowingCount,
+				&u.IsFollowing,
+			); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			items = append(items, u)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(items)
+	})
+
+	mux.HandleFunc("GET /api/users/{id}/following", func(w http.ResponseWriter, r *http.Request) {
+		targetID := r.PathValue("id")
+		if !security.ValidateUUID(targetID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+		viewerID := optionalUserID(r)
+
+		rows, err := pool.Query(r.Context(), `
+			SELECT u.id, u.username,
+			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''),
+			       COALESCE(u.bio, ''), COALESCE(u.avatar, ''), u.is_private,
+			       COALESCE(u.banner_type, 'color'), COALESCE(u.banner_bg, '#8372F8'),
+			       COALESCE(u.avatar_position, 'right'),
+			       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
+			       (SELECT COUNT(*) FROM follows f2 WHERE f2.following_id = u.id),
+			       (SELECT COUNT(*) FROM follows f2 WHERE f2.follower_id = u.id),
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(
+			           SELECT 1 FROM follows f3 WHERE f3.follower_id = $2::uuid AND f3.following_id = u.id
+			       ) END
+			FROM follows f
+			JOIN users u ON u.id = f.following_id
+			WHERE f.follower_id = $1
+			ORDER BY f.created_at DESC
+			LIMIT 100
+		`, targetID, viewerID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		items := make([]artwork.UserProfile, 0)
+		for rows.Next() {
+			var u artwork.UserProfile
+			if err := rows.Scan(
+				&u.ID, &u.Username, &u.FirstName, &u.LastName,
+				&u.Bio, &u.Avatar, &u.IsPrivate,
+				&u.BannerType, &u.BannerBackground, &u.AvatarPosition,
+				&u.ArtworksCount, &u.FollowersCount, &u.FollowingCount,
+				&u.IsFollowing,
+			); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			items = append(items, u)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(items)
+	})
+
+	mux.HandleFunc("GET /api/artworks", func(w http.ResponseWriter, r *http.Request) {
+		viewerID := optionalUserID(r)
+		rows, err := pool.Query(r.Context(), `
+			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
+			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
+			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $1::uuid) END,
+			       CASE WHEN $1 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $1::uuid) END
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
-			WHERE u.is_private = false
+			WHERE u.is_private = false OR ($1 <> '' AND u.id = $1::uuid)
 			ORDER BY a.created_at DESC, a.id DESC
-			LIMIT 20
-		`)
+			LIMIT 40
+		`, viewerID)
 		if err != nil {
 			log.Printf("query artworks: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -547,24 +920,20 @@ func main() {
 		}
 		defer rows.Close()
 
-		type feedItem struct {
-			artwork.Artwork
-			AuthorID string `json:"author_id"`
-			Username string `json:"username"`
-			Avatar   string `json:"avatar"`
-		}
-
-		items := make([]feedItem, 0)
+		items := make([]artwork.FeedArtwork, 0)
 		for rows.Next() {
-			var item feedItem
+			var item artwork.FeedArtwork
 			if err := rows.Scan(
-				&item.ID, &item.Title, &item.ImageURL, &item.Width, &item.Height,
-				&item.AuthorID, &item.Username, &item.Avatar,
+				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				log.Printf("scan artwork: %v", err)
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
+			item.UserID = item.AuthorID
 			items = append(items, item)
 		}
 
@@ -579,17 +948,30 @@ func main() {
 			w.Write([]byte("[]"))
 			return
 		}
+		viewerID := optionalUserID(r)
 		pattern := "%" + q + "%"
+		tagQuery := strings.ToLower(strings.TrimPrefix(q, "#"))
 
 		rows, err := pool.Query(r.Context(), `
-			SELECT a.id, a.title, a.image_url, a.width, a.height,
-			       u.id, u.username, COALESCE(u.avatar, '')
+			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
+			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
+			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $3::uuid) END,
+			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $3::uuid) END
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
-			WHERE u.is_private = false AND (a.title ILIKE $1 OR u.username ILIKE $1)
+			WHERE u.is_private = false AND (
+				a.title ILIKE $1 OR
+				a.description ILIKE $1 OR
+				u.username ILIKE $1 OR
+				u.first_name ILIKE $1 OR
+				$2 = ANY(a.tags)
+			)
 			ORDER BY a.created_at DESC, a.id DESC
-			LIMIT 30
-		`, pattern)
+			LIMIT 40
+		`, pattern, tagQuery, viewerID)
 		if err != nil {
 			log.Printf("search artworks: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -597,29 +979,61 @@ func main() {
 		}
 		defer rows.Close()
 
-		type feedItem struct {
-			artwork.Artwork
-			AuthorID string `json:"author_id"`
-			Username string `json:"username"`
-			Avatar   string `json:"avatar"`
-		}
-
-		items := make([]feedItem, 0)
+		items := make([]artwork.FeedArtwork, 0)
 		for rows.Next() {
-			var item feedItem
+			var item artwork.FeedArtwork
 			if err := rows.Scan(
-				&item.ID, &item.Title, &item.ImageURL, &item.Width, &item.Height,
-				&item.AuthorID, &item.Username, &item.Avatar,
+				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				log.Printf("scan search artwork: %v", err)
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
+			item.UserID = item.AuthorID
 			items = append(items, item)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(items)
+	})
+
+	mux.HandleFunc("GET /api/artworks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		artworkID := r.PathValue("id")
+		if !security.ValidateUUID(artworkID) {
+			http.Error(w, "invalid artwork id", http.StatusBadRequest)
+			return
+		}
+		viewerID := optionalUserID(r)
+
+		var item artwork.FeedArtwork
+		err := pool.QueryRow(r.Context(), `
+			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
+			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $2::uuid) END,
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $2::uuid) END
+			FROM artworks a
+			JOIN users u ON u.id = a.user_id
+			WHERE a.id = $1
+		`, artworkID, viewerID).Scan(
+			&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
+			&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
+			&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+			&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
+		)
+		if err != nil {
+			http.Error(w, "artwork not found", http.StatusNotFound)
+			return
+		}
+		item.UserID = item.AuthorID
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(item)
 	})
 
 	mux.HandleFunc("GET /api/users/{id}/artworks", func(w http.ResponseWriter, r *http.Request) {
@@ -635,30 +1049,35 @@ func main() {
 			return
 		}
 
-		if isPrivate {
-			requesterID, err := getUserID(r)
-			if err != nil || requesterID != targetID {
-				var isFollowing bool
-				if err == nil {
-					_ = pool.QueryRow(r.Context(), `
-						SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2)
-					`, requesterID, targetID).Scan(&isFollowing)
-				}
-				if !isFollowing {
-					w.Header().Set("Content-Type", "application/json")
-					w.Write([]byte("[]"))
-					return
-				}
+		viewerID := optionalUserID(r)
+		if isPrivate && viewerID != targetID {
+			var isFollowing bool
+			if viewerID != "" {
+				_ = pool.QueryRow(r.Context(), `
+					SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2)
+				`, viewerID, targetID).Scan(&isFollowing)
+			}
+			if !isFollowing {
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte("[]"))
+				return
 			}
 		}
 
 		rows, err := pool.Query(r.Context(), `
-			SELECT id, title, image_url, width, height
-			FROM artworks
-			WHERE user_id = $1
-			ORDER BY created_at DESC, id DESC
+			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
+			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $2::uuid) END,
+			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM bookmarks b WHERE b.artwork_id = a.id AND b.user_id = $2::uuid) END
+			FROM artworks a
+			JOIN users u ON u.id = a.user_id
+			WHERE a.user_id = $1
+			ORDER BY a.created_at DESC, a.id DESC
 			LIMIT 50
-		`, targetID)
+		`, targetID, viewerID)
 		if err != nil {
 			log.Printf("query user artworks: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -666,19 +1085,25 @@ func main() {
 		}
 		defer rows.Close()
 
-		artworks := make([]artwork.Artwork, 0)
+		items := make([]artwork.FeedArtwork, 0)
 		for rows.Next() {
-			var a artwork.Artwork
-			if err := rows.Scan(&a.ID, &a.Title, &a.ImageURL, &a.Width, &a.Height); err != nil {
+			var item artwork.FeedArtwork
+			if err := rows.Scan(
+				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
+			); err != nil {
 				log.Printf("scan artwork: %v", err)
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
-			artworks = append(artworks, a)
+			item.UserID = item.AuthorID
+			items = append(items, item)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(artworks)
+		json.NewEncoder(w).Encode(items)
 	})
 
 	mux.HandleFunc("POST /api/artworks", func(w http.ResponseWriter, r *http.Request) {
@@ -696,9 +1121,12 @@ func main() {
 
 		title := truncateRunes(r.FormValue("title"), maxArtworkTitleRunes)
 		if title == "" {
-			http.Error(w, "title is required", http.StatusBadRequest)
-			return
+			title = "Без названия"
 		}
+		description := truncateRunes(r.FormValue("description"), maxArtworkDescRunes)
+		externalLink := truncateRunes(r.FormValue("external_link"), 300)
+		tags := parseTags(r.FormValue("tags"))
+		allowComments := !strings.EqualFold(strings.TrimSpace(r.FormValue("allow_comments")), "false")
 
 		file, _, err := r.FormFile("image")
 		if err != nil {
@@ -731,16 +1159,21 @@ func main() {
 		}
 
 		var a artwork.Artwork
+		a.UserID = userID
 		a.Title = title
+		a.Description = description
 		a.ImageURL = imageURL
 		a.Width = width
 		a.Height = height
+		a.Tags = tags
+		a.ExternalLink = externalLink
+		a.AllowComments = allowComments
 
 		err = pool.QueryRow(r.Context(), `
-			INSERT INTO artworks (user_id, title, image_url, width, height)
-			VALUES ($1, $2, $3, $4, $5)
-			RETURNING id
-		`, userID, a.Title, a.ImageURL, a.Width, a.Height).Scan(&a.ID)
+			INSERT INTO artworks (user_id, title, description, image_url, width, height, tags, external_link, allow_comments)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			RETURNING id, created_at
+		`, userID, a.Title, a.Description, a.ImageURL, a.Width, a.Height, a.Tags, a.ExternalLink, a.AllowComments).Scan(&a.ID, &a.CreatedAt)
 		if err != nil {
 			_ = store.Delete(r.Context(), key)
 			log.Printf("insert artwork: %v", err)
@@ -779,6 +1212,156 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("POST /api/artworks/{id}/like", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		artworkID := r.PathValue("id")
+		if !security.ValidateUUID(artworkID) {
+			http.Error(w, "invalid artwork id", http.StatusBadRequest)
+			return
+		}
+
+		var ownerID, title string
+		if err := pool.QueryRow(r.Context(), `SELECT user_id, title FROM artworks WHERE id = $1`, artworkID).Scan(&ownerID, &title); err != nil {
+			http.Error(w, "artwork not found", http.StatusNotFound)
+			return
+		}
+
+		tag, err := pool.Exec(r.Context(), `
+			DELETE FROM likes WHERE user_id = $1 AND artwork_id = $2
+		`, userID, artworkID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		liked := false
+		if tag.RowsAffected() == 0 {
+			if _, err := pool.Exec(r.Context(), `INSERT INTO likes (user_id, artwork_id) VALUES ($1, $2)`, userID, artworkID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			liked = true
+			createNotification(r.Context(), pool, ownerID, userID, "like", artworkID, fmt.Sprintf("оценил ваш арт «%s»", title))
+		}
+
+		var count int
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM likes WHERE artwork_id = $1`, artworkID).Scan(&count)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"liked":       liked,
+			"likes_count": count,
+		})
+	})
+
+	mux.HandleFunc("GET /api/artworks/{id}/comments", func(w http.ResponseWriter, r *http.Request) {
+		artworkID := r.PathValue("id")
+		if !security.ValidateUUID(artworkID) {
+			http.Error(w, "invalid artwork id", http.StatusBadRequest)
+			return
+		}
+
+		rows, err := pool.Query(r.Context(), `
+			SELECT c.id, c.artwork_id, u.id, u.username,
+			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       c.text, c.created_at
+			FROM comments c
+			JOIN users u ON u.id = c.user_id
+			WHERE c.artwork_id = $1
+			ORDER BY c.created_at DESC
+			LIMIT 100
+		`, artworkID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		items := make([]artwork.Comment, 0)
+		for rows.Next() {
+			var c artwork.Comment
+			if err := rows.Scan(
+				&c.ID, &c.ArtworkID, &c.UserID, &c.Username,
+				&c.FirstName, &c.LastName, &c.Avatar,
+				&c.Text, &c.CreatedAt,
+			); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			items = append(items, c)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(items)
+	})
+
+	mux.HandleFunc("POST /api/artworks/{id}/comments", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		artworkID := r.PathValue("id")
+		if !security.ValidateUUID(artworkID) {
+			http.Error(w, "invalid artwork id", http.StatusBadRequest)
+			return
+		}
+
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		text := truncateRunes(req.Text, maxCommentRunes)
+		if text == "" {
+			http.Error(w, "comment text is required", http.StatusBadRequest)
+			return
+		}
+
+		var ownerID string
+		var allowComments bool
+		if err := pool.QueryRow(r.Context(), `
+			SELECT user_id, allow_comments FROM artworks WHERE id = $1
+		`, artworkID).Scan(&ownerID, &allowComments); err != nil {
+			http.Error(w, "artwork not found", http.StatusNotFound)
+			return
+		}
+		if !allowComments {
+			http.Error(w, "comments are disabled", http.StatusForbidden)
+			return
+		}
+
+		var c artwork.Comment
+		c.ArtworkID = artworkID
+		c.UserID = userID
+		c.Text = text
+		if err := pool.QueryRow(r.Context(), `
+			INSERT INTO comments (artwork_id, user_id, text)
+			VALUES ($1, $2, $3)
+			RETURNING id, created_at
+		`, artworkID, userID, text).Scan(&c.ID, &c.CreatedAt); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		_ = pool.QueryRow(r.Context(), `
+			SELECT username, COALESCE(first_name, ''), COALESCE(last_name, ''), COALESCE(avatar, '')
+			FROM users WHERE id = $1
+		`, userID).Scan(&c.Username, &c.FirstName, &c.LastName, &c.Avatar)
+
+		createNotification(r.Context(), pool, ownerID, userID, "comment", artworkID, fmt.Sprintf("оставил комментарий: «%s»", truncateRunes(text, 60)))
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(c)
+	})
+
 	mux.HandleFunc("GET /api/bookmarks", func(w http.ResponseWriter, r *http.Request) {
 		userID, err := getUserID(r)
 		if err != nil {
@@ -787,8 +1370,13 @@ func main() {
 		}
 
 		rows, err := pool.Query(r.Context(), `
-			SELECT a.id, a.title, a.image_url, a.width, a.height,
-			       u.id, u.username, COALESCE(u.avatar, '')
+			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
+			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
+			       EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $1),
+			       true
 			FROM bookmarks b
 			JOIN artworks a ON a.id = b.artwork_id
 			JOIN users u ON u.id = a.user_id
@@ -803,23 +1391,19 @@ func main() {
 		}
 		defer rows.Close()
 
-		type feedItem struct {
-			artwork.Artwork
-			AuthorID string `json:"author_id"`
-			Username string `json:"username"`
-			Avatar   string `json:"avatar"`
-		}
-
-		items := make([]feedItem, 0)
+		items := make([]artwork.FeedArtwork, 0)
 		for rows.Next() {
-			var item feedItem
+			var item artwork.FeedArtwork
 			if err := rows.Scan(
-				&item.ID, &item.Title, &item.ImageURL, &item.Width, &item.Height,
-				&item.AuthorID, &item.Username, &item.Avatar,
+				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
+			item.UserID = item.AuthorID
 			items = append(items, item)
 		}
 
@@ -839,6 +1423,12 @@ func main() {
 			return
 		}
 
+		var ownerID string
+		if err := pool.QueryRow(r.Context(), `SELECT user_id FROM artworks WHERE id = $1`, artworkID).Scan(&ownerID); err != nil {
+			http.Error(w, "artwork not found", http.StatusNotFound)
+			return
+		}
+
 		tag, err := pool.Exec(r.Context(), `
 			DELETE FROM bookmarks WHERE user_id = $1 AND artwork_id = $2
 		`, userID, artworkID)
@@ -849,18 +1439,91 @@ func main() {
 
 		bookmarked := false
 		if tag.RowsAffected() == 0 {
-			_, err = pool.Exec(r.Context(), `
-				INSERT INTO bookmarks (user_id, artwork_id) VALUES ($1, $2)
-			`, userID, artworkID)
-			if err != nil {
+			if _, err := pool.Exec(r.Context(), `INSERT INTO bookmarks (user_id, artwork_id) VALUES ($1, $2)`, userID, artworkID); err != nil {
 				http.Error(w, "artwork not found", http.StatusNotFound)
 				return
 			}
 			bookmarked = true
+			createNotification(r.Context(), pool, ownerID, userID, "save", artworkID, "сохранил ваш арт в коллекцию")
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]bool{"bookmarked": bookmarked})
+	})
+
+	mux.HandleFunc("GET /api/notifications", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		rows, err := pool.Query(r.Context(), `
+			SELECT n.id, n.type, u.id, u.username,
+			       COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       COALESCE(n.artwork_id::text, ''), COALESCE(a.title, ''), COALESCE(a.image_url, ''),
+			       COALESCE(n.text, ''), n.is_read, n.created_at
+			FROM notifications n
+			JOIN users u ON u.id = n.actor_id
+			LEFT JOIN artworks a ON a.id = n.artwork_id
+			WHERE n.user_id = $1
+			ORDER BY n.created_at DESC
+			LIMIT 50
+		`, userID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		items := make([]artwork.Notification, 0)
+		for rows.Next() {
+			var n artwork.Notification
+			if err := rows.Scan(
+				&n.ID, &n.Type, &n.ActorID, &n.Username,
+				&n.FirstName, &n.LastName, &n.Avatar,
+				&n.ArtworkID, &n.ArtworkTitle, &n.ArtworkURL,
+				&n.Text, &n.IsRead, &n.CreatedAt,
+			); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			items = append(items, n)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(items)
+	})
+
+	mux.HandleFunc("POST /api/notifications/read-all", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if _, err := pool.Exec(r.Context(), `UPDATE notifications SET is_read = true WHERE user_id = $1`, userID); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /api/notifications/{id}/read", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := getUserID(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		notifID := r.PathValue("id")
+		if !security.ValidateUUID(notifID) {
+			http.Error(w, "invalid notification id", http.StatusBadRequest)
+			return
+		}
+		if _, err := pool.Exec(r.Context(), `UPDATE notifications SET is_read = true WHERE id = $1 AND user_id = $2`, notifID, userID); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	authLimiter := security.NewRateLimiter(15, time.Minute)

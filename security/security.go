@@ -25,7 +25,6 @@ var (
 	hexColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 )
 
-// RateLimiter implements a simple per-IP fixed-window rate limiter with periodic cleanup.
 type RateLimiter struct {
 	mu      sync.Mutex
 	clients map[string]*clientWindow
@@ -109,7 +108,7 @@ func Middleware(next http.Handler, authLimiter, apiLimiter *RateLimiter) http.Ha
 	allowedOrigins := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS"))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Security headers
+
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -119,7 +118,6 @@ func Middleware(next http.Handler, authLimiter, apiLimiter *RateLimiter) http.Ha
 			w.Header().Set("Cache-Control", "no-store")
 		}
 
-		// CORS
 		origin := r.Header.Get("Origin")
 		if allowedOrigins == "" || allowedOrigins == "*" {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -191,7 +189,6 @@ func ValidateUUID(id string) bool {
 	return err == nil
 }
 
-// ValidateImageUpload verifies the real MIME type via magic bytes and decodes image dimensions.
 func ValidateImageUpload(data []byte, maxWidth, maxHeight int) (ext, contentType string, width, height int, err error) {
 	if len(data) == 0 {
 		return "", "", 0, 0, errors.New("empty image")

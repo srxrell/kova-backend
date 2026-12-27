@@ -42,12 +42,11 @@ func TestValidators(t *testing.T) {
 }
 
 func TestValidateImageUpload(t *testing.T) {
-	// Reject spoofed PNG (HTML payload)
+
 	if _, _, _, _, err := ValidateImageUpload([]byte("<html><script>alert(1)</script></html>"), 1000, 1000); err == nil {
 		t.Fatal("expected spoofed non-image bytes to be rejected")
 	}
 
-	// Accept real PNG
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.Set(0, 0, color.RGBA{R: 255, A: 255})
 	var buf bytes.Buffer
