@@ -3,28 +3,63 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"backend/auth"
 	"backend/db"
 	"backend/models/artwork"
+	"backend/security"
 	"backend/storage"
 
 	"github.com/joho/godotenv"
 )
+
+const (
+	maxJSONBodyBytes   int64 = 64 << 10 // 64 KB
+	maxAvatarBytes     int64 = 10 << 20 // 10 MB
+	maxArtworkBytes    int64 = 15 << 20 // 15 MB
+	maxImageDimension        = 16384
+	maxProfileNameRunes      = 50
+	maxArtworkTitleRunes     = 120
+)
+
+func loadJWTSecret() []byte {
+	jwtSecret := os.Getenv("JWT_SECRET")
+	isProd := os.Getenv("RENDER") != "" || strings.EqualFold(os.Getenv("APP_ENV"), "production")
+
+	if len(jwtSecret) < 32 {
+		if isProd {
+			log.Fatal("SECURITY ERROR: JWT_SECRET must be set and at least 32 characters in production")
+		}
+		if jwtSecret == "" {
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err != nil {
+				log.Fatalf("failed to generate ephemeral jwt secret: %v", err)
+			}
+			log.Println("WARNING: JWT_SECRET not set; using ephemeral random key for this dev session")
+			return buf
+		}
+		log.Println("WARNING: JWT_SECRET is shorter than 32 characters; use a stronger secret in production")
+	}
+	return []byte(jwtSecret)
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) > max {
+		return string(r[:max])
+	}
+	return string(r)
+}
 
 func main() {
 	if err := godotenv.Load(); err != nil {
@@ -53,11 +88,7 @@ func main() {
 		dsn = "postgres://postgres:postgres@localhost:5432/kovadb?sslmode=disable"
 	}
 
-	jwtSecret := os.Getenv("JWT_SECRET")
-	if jwtSecret == "" {
-		jwtSecret = "dev-secret-change-me"
-	}
-	secret := []byte(jwtSecret)
+	secret := loadJWTSecret()
 
 	port := os.Getenv("PORT")
 	if port == "" || port == "6543" {
@@ -103,10 +134,10 @@ func main() {
 
 	getUserID := func(r *http.Request) (string, error) {
 		header := r.Header.Get("Authorization")
-		if len(header) < 8 || header[:7] != "Bearer " {
+		if len(header) < 8 || !strings.EqualFold(header[:7], "Bearer ") {
 			return "", fmt.Errorf("missing token")
 		}
-		return auth.ParseToken(header[7:], secret)
+		return auth.ParseToken(strings.TrimSpace(header[7:]), secret)
 	}
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -124,12 +155,23 @@ func main() {
 			Email    string `json:"email"`
 			Password string `json:"password"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		if req.Username == "" || req.Email == "" || len(req.Password) < 6 {
-			http.Error(w, "username, email and password (min 6 chars) required", http.StatusBadRequest)
+
+		req.Username = strings.TrimSpace(req.Username)
+		if !security.ValidateUsername(req.Username) {
+			http.Error(w, "username must be 3-30 chars (letters, digits, . or _)", http.StatusBadRequest)
+			return
+		}
+		normalizedEmail, ok := security.ValidateEmail(req.Email)
+		if !ok {
+			http.Error(w, "invalid email address", http.StatusBadRequest)
+			return
+		}
+		if !security.ValidatePassword(req.Password) {
+			http.Error(w, "password must be 6-128 characters", http.StatusBadRequest)
 			return
 		}
 
@@ -144,9 +186,9 @@ func main() {
 			INSERT INTO users (username, email, password_hash)
 			VALUES ($1, $2, $3)
 			RETURNING id
-		`, req.Username, req.Email, hash).Scan(&userID)
+		`, req.Username, normalizedEmail, hash).Scan(&userID)
 		if err != nil {
-			http.Error(w, "user already exists", http.StatusConflict)
+			http.Error(w, "username or email already in use", http.StatusConflict)
 			return
 		}
 
@@ -169,15 +211,21 @@ func main() {
 			Email    string `json:"email"`
 			Password string `json:"password"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+
+		normalizedEmail, ok := security.ValidateEmail(req.Email)
+		if !ok || !security.ValidatePassword(req.Password) {
+			http.Error(w, "invalid credentials", http.StatusUnauthorized)
 			return
 		}
 
 		var userID, hash string
 		err := pool.QueryRow(r.Context(), `
-			SELECT id, password_hash FROM users WHERE email = $1
-		`, req.Email).Scan(&userID, &hash)
+			SELECT id, password_hash FROM users WHERE LOWER(email) = $1
+		`, normalizedEmail).Scan(&userID, &hash)
 		if err != nil || !auth.VerifyPassword(req.Password, hash) {
 			http.Error(w, "invalid credentials", http.StatusUnauthorized)
 			return
@@ -240,19 +288,30 @@ func main() {
 			LastName  *string `json:"lastname"`
 			IsPrivate *bool   `json:"isprivate"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
 
 		if req.FirstName != nil {
-			_, _ = pool.Exec(r.Context(), `UPDATE users SET first_name = $1 WHERE id = $2`, strings.TrimSpace(*req.FirstName), userID)
+			fn := truncateRunes(*req.FirstName, maxProfileNameRunes)
+			if _, err := pool.Exec(r.Context(), `UPDATE users SET first_name = $1 WHERE id = $2`, fn, userID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
 		}
 		if req.LastName != nil {
-			_, _ = pool.Exec(r.Context(), `UPDATE users SET last_name = $1 WHERE id = $2`, strings.TrimSpace(*req.LastName), userID)
+			ln := truncateRunes(*req.LastName, maxProfileNameRunes)
+			if _, err := pool.Exec(r.Context(), `UPDATE users SET last_name = $1 WHERE id = $2`, ln, userID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
 		}
 		if req.IsPrivate != nil {
-			_, _ = pool.Exec(r.Context(), `UPDATE users SET is_private = $1 WHERE id = $2`, *req.IsPrivate, userID)
+			if _, err := pool.Exec(r.Context(), `UPDATE users SET is_private = $1 WHERE id = $2`, *req.IsPrivate, userID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -261,6 +320,11 @@ func main() {
 
 	mux.HandleFunc("GET /api/users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		targetID := r.PathValue("id")
+		if !security.ValidateUUID(targetID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+
 		var resp artwork.UserProfile
 		err := pool.QueryRow(r.Context(), `
 			SELECT u.id, u.username,
@@ -293,31 +357,35 @@ func main() {
 			return
 		}
 
-		if err := r.ParseMultipartForm(10 << 20); err != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAvatarBytes+(1<<20))
+		if err := r.ParseMultipartForm(maxAvatarBytes); err != nil {
 			http.Error(w, "file too large or invalid form", http.StatusBadRequest)
 			return
 		}
 
-		file, fh, err := r.FormFile("image")
+		file, _, err := r.FormFile("image")
 		if err != nil {
 			http.Error(w, "image file is required", http.StatusBadRequest)
 			return
 		}
 		defer file.Close()
 
-		ext := strings.ToLower(filepath.Ext(fh.Filename))
-		if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" {
-			http.Error(w, "only png, jpg, jpeg, gif allowed", http.StatusBadRequest)
-			return
-		}
-
-		data, err := io.ReadAll(io.LimitReader(file, 10<<20))
+		data, err := io.ReadAll(io.LimitReader(file, maxAvatarBytes+1))
 		if err != nil {
 			http.Error(w, "failed to read file", http.StatusInternalServerError)
 			return
 		}
+		if int64(len(data)) > maxAvatarBytes {
+			http.Error(w, "file too large (max 10 MB)", http.StatusBadRequest)
+			return
+		}
 
-		contentType := http.DetectContentType(data)
+		ext, contentType, _, _, err := security.ValidateImageUpload(data, maxImageDimension, maxImageDimension)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
 		_, avatarURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 		if err != nil {
 			log.Printf("save avatar: %v", err)
@@ -348,30 +416,34 @@ func main() {
 
 		ct := r.Header.Get("Content-Type")
 		if strings.HasPrefix(ct, "multipart/form-data") {
-			if err := r.ParseMultipartForm(10 << 20); err != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxAvatarBytes+(1<<20))
+			if err := r.ParseMultipartForm(maxAvatarBytes); err != nil {
 				http.Error(w, "file too large or invalid form", http.StatusBadRequest)
 				return
 			}
-			file, fh, err := r.FormFile("image")
+			file, _, err := r.FormFile("image")
 			if err != nil {
 				http.Error(w, "image file is required", http.StatusBadRequest)
 				return
 			}
 			defer file.Close()
 
-			ext := strings.ToLower(filepath.Ext(fh.Filename))
-			if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" {
-				http.Error(w, "only png, jpg, jpeg, gif allowed", http.StatusBadRequest)
-				return
-			}
-
-			data, err := io.ReadAll(io.LimitReader(file, 10<<20))
+			data, err := io.ReadAll(io.LimitReader(file, maxAvatarBytes+1))
 			if err != nil {
 				http.Error(w, "failed to read file", http.StatusInternalServerError)
 				return
 			}
+			if int64(len(data)) > maxAvatarBytes {
+				http.Error(w, "file too large (max 10 MB)", http.StatusBadRequest)
+				return
+			}
 
-			contentType := http.DetectContentType(data)
+			ext, contentType, _, _, err := security.ValidateImageUpload(data, maxImageDimension, maxImageDimension)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+
 			_, imageURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 			if err != nil {
 				log.Printf("save banner: %v", err)
@@ -398,8 +470,8 @@ func main() {
 		var req struct {
 			Color string `json:"color"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !strings.HasPrefix(req.Color, "#") {
-			http.Error(w, "invalid hex color", http.StatusBadRequest)
+		if err := security.DecodeJSON(w, r, &req, maxJSONBodyBytes); err != nil || !security.ValidateHexColor(req.Color) {
+			http.Error(w, "invalid hex color (expected #RRGGBB)", http.StatusBadRequest)
 			return
 		}
 
@@ -425,6 +497,10 @@ func main() {
 			return
 		}
 		targetID := r.PathValue("id")
+		if !security.ValidateUUID(targetID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
 		if userID == targetID {
 			http.Error(w, "cannot follow yourself", http.StatusBadRequest)
 			return
@@ -460,6 +536,7 @@ func main() {
 			       u.id, u.username, COALESCE(u.avatar, '')
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
+			WHERE u.is_private = false
 			ORDER BY a.created_at DESC, a.id DESC
 			LIMIT 20
 		`)
@@ -496,7 +573,7 @@ func main() {
 	})
 
 	mux.HandleFunc("GET /api/artworks/search", func(w http.ResponseWriter, r *http.Request) {
-		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		q := truncateRunes(r.URL.Query().Get("q"), 80)
 		if q == "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte("[]"))
@@ -509,7 +586,7 @@ func main() {
 			       u.id, u.username, COALESCE(u.avatar, '')
 			FROM artworks a
 			JOIN users u ON u.id = a.user_id
-			WHERE a.title ILIKE $1 OR u.username ILIKE $1
+			WHERE u.is_private = false AND (a.title ILIKE $1 OR u.username ILIKE $1)
 			ORDER BY a.created_at DESC, a.id DESC
 			LIMIT 30
 		`, pattern)
@@ -546,14 +623,42 @@ func main() {
 	})
 
 	mux.HandleFunc("GET /api/users/{id}/artworks", func(w http.ResponseWriter, r *http.Request) {
-		userID := r.PathValue("id")
+		targetID := r.PathValue("id")
+		if !security.ValidateUUID(targetID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+
+		var isPrivate bool
+		if err := pool.QueryRow(r.Context(), `SELECT is_private FROM users WHERE id = $1`, targetID).Scan(&isPrivate); err != nil {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+
+		if isPrivate {
+			requesterID, err := getUserID(r)
+			if err != nil || requesterID != targetID {
+				var isFollowing bool
+				if err == nil {
+					_ = pool.QueryRow(r.Context(), `
+						SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2)
+					`, requesterID, targetID).Scan(&isFollowing)
+				}
+				if !isFollowing {
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]byte("[]"))
+					return
+				}
+			}
+		}
+
 		rows, err := pool.Query(r.Context(), `
 			SELECT id, title, image_url, width, height
 			FROM artworks
 			WHERE user_id = $1
 			ORDER BY created_at DESC, id DESC
 			LIMIT 50
-		`, userID)
+		`, targetID)
 		if err != nil {
 			log.Printf("query user artworks: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -583,43 +688,41 @@ func main() {
 			return
 		}
 
-		if err := r.ParseMultipartForm(15 << 20); err != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxArtworkBytes+(1<<20))
+		if err := r.ParseMultipartForm(maxArtworkBytes); err != nil {
 			http.Error(w, "file too large or invalid form", http.StatusBadRequest)
 			return
 		}
 
-		title := strings.TrimSpace(r.FormValue("title"))
+		title := truncateRunes(r.FormValue("title"), maxArtworkTitleRunes)
 		if title == "" {
 			http.Error(w, "title is required", http.StatusBadRequest)
 			return
 		}
 
-		file, fh, err := r.FormFile("image")
+		file, _, err := r.FormFile("image")
 		if err != nil {
 			http.Error(w, "image file is required", http.StatusBadRequest)
 			return
 		}
 		defer file.Close()
 
-		ext := strings.ToLower(filepath.Ext(fh.Filename))
-		if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" {
-			http.Error(w, "only png, jpg, jpeg, gif allowed", http.StatusBadRequest)
-			return
-		}
-
-		data, err := io.ReadAll(io.LimitReader(file, 15<<20))
+		data, err := io.ReadAll(io.LimitReader(file, maxArtworkBytes+1))
 		if err != nil {
 			http.Error(w, "failed to read file", http.StatusInternalServerError)
 			return
 		}
-
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil {
-			http.Error(w, "invalid image", http.StatusBadRequest)
+		if int64(len(data)) > maxArtworkBytes {
+			http.Error(w, "file too large (max 15 MB)", http.StatusBadRequest)
 			return
 		}
 
-		contentType := http.DetectContentType(data)
+		ext, contentType, width, height, err := security.ValidateImageUpload(data, maxImageDimension, maxImageDimension)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
 		key, imageURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 		if err != nil {
 			log.Printf("save image: %v", err)
@@ -630,8 +733,8 @@ func main() {
 		var a artwork.Artwork
 		a.Title = title
 		a.ImageURL = imageURL
-		a.Width = cfg.Width
-		a.Height = cfg.Height
+		a.Width = width
+		a.Height = height
 
 		err = pool.QueryRow(r.Context(), `
 			INSERT INTO artworks (user_id, title, image_url, width, height)
@@ -657,6 +760,10 @@ func main() {
 			return
 		}
 		artworkID := r.PathValue("id")
+		if !security.ValidateUUID(artworkID) {
+			http.Error(w, "invalid artwork id", http.StatusBadRequest)
+			return
+		}
 
 		tag, err := pool.Exec(r.Context(), `
 			DELETE FROM artworks WHERE id = $1 AND user_id = $2
@@ -727,6 +834,10 @@ func main() {
 			return
 		}
 		artworkID := r.PathValue("id")
+		if !security.ValidateUUID(artworkID) {
+			http.Error(w, "invalid artwork id", http.StatusBadRequest)
+			return
+		}
 
 		tag, err := pool.Exec(r.Context(), `
 			DELETE FROM bookmarks WHERE user_id = $1 AND artwork_id = $2
@@ -752,29 +863,20 @@ func main() {
 		json.NewEncoder(w).Encode(map[string]bool{"bookmarked": bookmarked})
 	})
 
+	authLimiter := security.NewRateLimiter(15, time.Minute)
+	apiLimiter := security.NewRateLimiter(120, time.Minute)
+
 	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      corsMiddleware(mux),
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:           ":" + port,
+		Handler:        security.Middleware(mux, authLimiter, apiLimiter),
+		ReadTimeout:    15 * time.Second,
+		WriteTimeout:   30 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 1 << 20,
 	}
 
 	log.Printf("Server listening on http://localhost:%s", port)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server failed: %v", err)
 	}
-}
-
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
