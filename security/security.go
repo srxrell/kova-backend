@@ -214,5 +214,9 @@ func ValidateImageUpload(data []byte, maxWidth, maxHeight int) (ext, contentType
 		return "", "", 0, 0, errors.New("image dimensions out of allowed bounds")
 	}
 
+	if err := CheckAIGeneratedImage(data); err != nil {
+		return "", "", 0, 0, err
+	}
+
 	return ext, contentType, cfg.Width, cfg.Height, nil
 }

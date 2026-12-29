@@ -785,7 +785,16 @@ func main() {
 		}
 
 		var oldAvatar string
-		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(avatar, '') FROM users WHERE id = $1`, userID).Scan(&oldAvatar)
+		var isSlopMarked bool
+		err = pool.QueryRow(r.Context(), `SELECT COALESCE(avatar, ''), is_ai_slop_marked FROM users WHERE id = $1`, userID).Scan(&oldAvatar, &isSlopMarked)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if isSlopMarked {
+			http.Error(w, "account is marked as AI SLOP", http.StatusForbidden)
+			return
+		}
 
 		_, avatarURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 		if err != nil {
@@ -818,7 +827,16 @@ func main() {
 			return
 		}
 		var oldAvatar string
-		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(avatar, '') FROM users WHERE id = $1`, userID).Scan(&oldAvatar)
+		var isSlopMarked bool
+		err = pool.QueryRow(r.Context(), `SELECT COALESCE(avatar, ''), is_ai_slop_marked FROM users WHERE id = $1`, userID).Scan(&oldAvatar, &isSlopMarked)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if isSlopMarked {
+			http.Error(w, "account is marked as AI SLOP", http.StatusForbidden)
+			return
+		}
 		if _, err := pool.Exec(r.Context(), `UPDATE users SET avatar = '' WHERE id = $1`, userID); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
@@ -867,7 +885,16 @@ func main() {
 			}
 
 			var oldBannerType, oldBannerBg string
-			_ = pool.QueryRow(r.Context(), `SELECT COALESCE(banner_type, ''), COALESCE(banner_bg, '') FROM users WHERE id = $1`, userID).Scan(&oldBannerType, &oldBannerBg)
+			var isSlopMarked bool
+			err = pool.QueryRow(r.Context(), `SELECT COALESCE(banner_type, ''), COALESCE(banner_bg, ''), is_ai_slop_marked FROM users WHERE id = $1`, userID).Scan(&oldBannerType, &oldBannerBg, &isSlopMarked)
+			if err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if isSlopMarked {
+				http.Error(w, "account is marked as AI SLOP", http.StatusForbidden)
+				return
+			}
 
 			_, imageURL, err := store.Save(r.Context(), bytes.NewReader(data), ext, contentType)
 			if err != nil {
