@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1164,6 +1165,18 @@ func main() {
 
 	mux.HandleFunc("GET /api/artworks", func(w http.ResponseWriter, r *http.Request) {
 		viewerID := optionalUserID(r)
+		limit := 14
+		offset := 0
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 && n <= 50 {
+				limit = n
+			}
+		}
+		if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+			if n, err := strconv.Atoi(rawOffset); err == nil && n >= 0 {
+				offset = n
+			}
+		}
 		rows, err := pool.Query(r.Context(), `
 			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
 			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.is_ai_slop_marked, a.created_at,
@@ -1176,8 +1189,8 @@ func main() {
 			JOIN users u ON u.id = a.user_id
 			WHERE u.is_private = false OR ($1 <> '' AND u.id::text = $1)
 			ORDER BY a.created_at DESC, a.id DESC
-			LIMIT 40
-		`, viewerID)
+			LIMIT $2 OFFSET $3
+		`, viewerID, limit, offset)
 		if err != nil {
 			log.Printf("query artworks: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
