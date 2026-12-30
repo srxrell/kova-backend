@@ -36,7 +36,6 @@ var aiMetadataSignatures = []string{
 	"fusionbrain",
 	"civitai",
 	"negative prompt:",
-	"steps: ",
 	"cfg scale:",
 	"denoising strength:",
 }
@@ -77,8 +76,8 @@ func containsAISignature(raw []byte) bool {
 		}
 	}
 
-	// Automatic1111 / SD PNG parameter prefix
-	if strings.Contains(lower, "parameters\x00") &&
+	// Automatic1111 / SD PNG parameter prefix or steps+sampler combo
+	if (strings.Contains(lower, "parameters\x00") || strings.Contains(lower, "steps: ")) &&
 		(strings.Contains(lower, "sampler:") || strings.Contains(lower, "seed:") || strings.Contains(lower, "model:")) {
 		return true
 	}

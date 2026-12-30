@@ -2,6 +2,7 @@ package security
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
@@ -202,15 +203,27 @@ func ValidateImageUpload(data []byte, maxWidth, maxHeight int) (ext, contentType
 		ext = ".jpg"
 	case "image/gif":
 		ext = ".gif"
+	case "image/webp":
+		ext = ".webp"
 	default:
-		return "", "", 0, 0, errors.New("only valid png, jpg, gif images allowed")
+		return "", "", 0, 0, errors.New("only valid png, jpg, gif, webp images allowed")
 	}
 
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return "", "", 0, 0, errors.New("corrupted or invalid image")
+	var imgWidth, imgHeight int
+	if contentType == "image/webp" {
+		w, h, werr := decodeWebPConfig(data)
+		if werr != nil {
+			return "", "", 0, 0, errors.New("corrupted or invalid image")
+		}
+		imgWidth, imgHeight = w, h
+	} else {
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return "", "", 0, 0, errors.New("corrupted or invalid image")
+		}
+		imgWidth, imgHeight = cfg.Width, cfg.Height
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxWidth || cfg.Height > maxHeight {
+	if imgWidth <= 0 || imgHeight <= 0 || imgWidth > maxWidth || imgHeight > maxHeight {
 		return "", "", 0, 0, errors.New("image dimensions out of allowed bounds")
 	}
 
@@ -218,5 +231,35 @@ func ValidateImageUpload(data []byte, maxWidth, maxHeight int) (ext, contentType
 		return "", "", 0, 0, err
 	}
 
-	return ext, contentType, cfg.Width, cfg.Height, nil
+	return ext, contentType, imgWidth, imgHeight, nil
+}
+
+func decodeWebPConfig(data []byte) (int, int, error) {
+	if len(data) < 30 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return 0, 0, errors.New("invalid webp header")
+	}
+	chunk := string(data[12:16])
+	switch chunk {
+	case "VP8X":
+		w := (int(data[24]) | int(data[25])<<8 | int(data[26])<<16) + 1
+		h := (int(data[27]) | int(data[28])<<8 | int(data[29])<<16) + 1
+		return w, h, nil
+	case "VP8L":
+		if data[20] != 0x2f {
+			return 0, 0, errors.New("invalid vp8l signature")
+		}
+		v := binary.LittleEndian.Uint32(data[21:25])
+		w := int(v&0x3fff) + 1
+		h := int((v>>14)&0x3fff) + 1
+		return w, h, nil
+	case "VP8 ":
+		if data[23] != 0x9d || data[24] != 0x01 || data[25] != 0x2a {
+			return 0, 0, errors.New("invalid vp8 keyframe")
+		}
+		w := int(binary.LittleEndian.Uint16(data[26:28]) & 0x3fff)
+		h := int(binary.LittleEndian.Uint16(data[28:30]) & 0x3fff)
+		return w, h, nil
+	default:
+		return 0, 0, errors.New("unsupported webp chunk")
+	}
 }

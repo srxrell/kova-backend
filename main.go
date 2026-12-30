@@ -153,6 +153,7 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		       COALESCE(u.allow_comments_default, true), COALESCE(u.show_in_search, true),
 		       COALESCE(u.allow_mentions, true), COALESCE(u.theme_mode, 'light'),
 		       COALESCE(u.language, 'en'),
+		       u.is_ai_slop_marked,
 		       (SELECT COUNT(*) FROM artworks a WHERE a.user_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id),
 		       (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id),
@@ -169,6 +170,7 @@ func fetchUserProfile(ctx context.Context, pool *pgxpool.Pool, targetID, viewerI
 		&resp.NotifyComments, &resp.HideNSFW,
 		&resp.AllowCommentsDefault, &resp.ShowInSearch,
 		&resp.AllowMentions, &resp.ThemeMode, &resp.Language,
+		&resp.IsAISlopMarked,
 		&resp.ArtworksCount, &resp.FollowersCount, &resp.FollowingCount,
 		&resp.IsFollowing,
 	)
@@ -307,6 +309,8 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
 	})
+
+	registerGroupRoutes(mux, pool, store, getUserID, optionalUserID)
 
 	mux.HandleFunc("POST /api/auth/register", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1215,8 +1219,8 @@ func main() {
 
 		rows, err := pool.Query(r.Context(), `
 			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
-			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
-			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.is_ai_slop_marked, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''), u.is_ai_slop_marked,
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
 			       CASE WHEN $3 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $3) END,
@@ -1245,8 +1249,8 @@ func main() {
 			var item artwork.FeedArtwork
 			if err := rows.Scan(
 				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
-				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
-				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.IsAISlopMarked, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar, &item.AuthorIsAISlopMarked,
 				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				log.Printf("scan search artwork: %v", err)
@@ -1327,8 +1331,8 @@ func main() {
 
 		rows, err := pool.Query(r.Context(), `
 			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
-			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
-			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.is_ai_slop_marked, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''), u.is_ai_slop_marked,
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
 			       CASE WHEN $2 = '' THEN false ELSE EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id::text = $2) END,
@@ -1351,8 +1355,8 @@ func main() {
 			var item artwork.FeedArtwork
 			if err := rows.Scan(
 				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
-				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
-				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.IsAISlopMarked, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar, &item.AuthorIsAISlopMarked,
 				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				log.Printf("scan artwork: %v", err)
@@ -1485,6 +1489,22 @@ func main() {
 		externalLink := truncateRunes(r.FormValue("external_link"), 300)
 		tags := parseTags(r.FormValue("tags"))
 		allowComments := !strings.EqualFold(strings.TrimSpace(r.FormValue("allow_comments")), "false")
+		groupIDRaw := strings.TrimSpace(r.FormValue("group_id"))
+		var groupID *string
+		if groupIDRaw != "" {
+			if !security.ValidateUUID(groupIDRaw) {
+				http.Error(w, "invalid group_id", http.StatusBadRequest)
+				return
+			}
+			var isMember bool
+			if err := pool.QueryRow(r.Context(), `
+				SELECT EXISTS(SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2)
+			`, groupIDRaw, userID).Scan(&isMember); err != nil || !isMember {
+				http.Error(w, "join group before posting artwork to it", http.StatusForbidden)
+				return
+			}
+			groupID = &groupIDRaw
+		}
 
 		file, _, err := r.FormFile("image")
 		if err != nil {
@@ -1526,12 +1546,13 @@ func main() {
 		a.Tags = tags
 		a.ExternalLink = externalLink
 		a.AllowComments = allowComments
+		a.GroupID = groupID
 
 		err = pool.QueryRow(r.Context(), `
-			INSERT INTO artworks (user_id, title, description, image_url, width, height, tags, external_link, allow_comments)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			INSERT INTO artworks (user_id, title, description, image_url, width, height, tags, external_link, allow_comments, group_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 			RETURNING id, created_at
-		`, userID, a.Title, a.Description, a.ImageURL, a.Width, a.Height, a.Tags, a.ExternalLink, a.AllowComments).Scan(&a.ID, &a.CreatedAt)
+		`, userID, a.Title, a.Description, a.ImageURL, a.Width, a.Height, a.Tags, a.ExternalLink, a.AllowComments, a.GroupID).Scan(&a.ID, &a.CreatedAt)
 		if err != nil {
 			_ = store.Delete(r.Context(), key)
 			log.Printf("insert artwork: %v", err)
@@ -1730,8 +1751,8 @@ func main() {
 
 		rows, err := pool.Query(r.Context(), `
 			SELECT a.id, a.title, COALESCE(a.description, ''), a.image_url, a.width, a.height,
-			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.created_at,
-			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''),
+			       COALESCE(a.tags, '{}'), COALESCE(a.external_link, ''), a.allow_comments, a.is_ai_slop_marked, a.created_at,
+			       u.id, u.username, COALESCE(u.first_name, ''), COALESCE(u.last_name, ''), COALESCE(u.avatar, ''), u.is_ai_slop_marked,
 			       (SELECT COUNT(*) FROM likes l WHERE l.artwork_id = a.id),
 			       (SELECT COUNT(*) FROM comments c WHERE c.artwork_id = a.id),
 			       EXISTS(SELECT 1 FROM likes l WHERE l.artwork_id = a.id AND l.user_id = $1),
@@ -1755,8 +1776,8 @@ func main() {
 			var item artwork.FeedArtwork
 			if err := rows.Scan(
 				&item.ID, &item.Title, &item.Description, &item.ImageURL, &item.Width, &item.Height,
-				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.CreatedAt,
-				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar,
+				&item.Tags, &item.ExternalLink, &item.AllowComments, &item.IsAISlopMarked, &item.CreatedAt,
+				&item.AuthorID, &item.AuthorUsername, &item.AuthorFirstName, &item.AuthorLastName, &item.AuthorAvatar, &item.AuthorIsAISlopMarked,
 				&item.LikesCount, &item.CommentsCount, &item.IsLiked, &item.IsBookmarked,
 			); err != nil {
 				http.Error(w, "internal error", http.StatusInternalServerError)

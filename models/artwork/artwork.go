@@ -14,6 +14,7 @@ type Artwork struct {
 	ExternalLink   string    `json:"external_link"`
 	AllowComments  bool      `json:"allow_comments"`
 	IsAISlopMarked bool      `json:"is_ai_slop_marked"`
+	GroupID        *string   `json:"group_id,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 }
 

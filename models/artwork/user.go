@@ -20,6 +20,7 @@ type User struct {
 	AllowMentions        bool   `json:"allow_mentions"`
 	ThemeMode            string `json:"theme_mode"`
 	Language             string `json:"language"`
+	IsAISlopMarked       bool   `json:"is_ai_slop_marked"`
 	Email                string `json:"-"`
 	Password             string `json:"-"`
 }
